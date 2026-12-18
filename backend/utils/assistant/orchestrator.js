@@ -7,6 +7,8 @@ const tools = require('./tools');
 const { ACTIONS } = require('./actions');
 const { calculerDevisDepuisTexte, calculerDevisMultiMetiers } = require('./metiers');
 const { getSession, recordAction, recordExchange } = require('./session');
+const { createConfirmation } = require('./confirmations');
+const { getAIOptions } = require('../ai-timeout');
 
 let groqClient = null;
 if (process.env.GROQ_API_KEY) {
@@ -742,7 +744,7 @@ async function formatResponse(userMessage, intent, data, conversationHistory = [
                 ],
                 temperature: 0.3,
                 max_tokens: 1200,
-            });
+            }, getAIOptions());
             return completion.choices[0].message.content.trim();
         } catch (err) {
             console.warn(`Format Groq (${model}) échec: ${err.message}`);
@@ -771,7 +773,24 @@ async function confirmAction(draft, userId) {
     if (!draft || !draft.type) throw new Error('Action invalide.');
     const action = ACTIONS[draft.type];
     if (!action) throw new Error('Action inconnue : ' + draft.type);
-    const result = await action.execute(draft.payload, userId);
+    //const result = await action.execute(draft.payload, userId);
+    let result;
+
+    if (draft.type === 'create_quote_simple') {
+        if (!draft.confirmationId) {
+            throw new Error(
+                'Confirmation manquante. Veuillez recréer le devis.'
+            );
+        }
+
+        result = await action.execute(
+            null,
+            userId,
+            draft.confirmationId
+        );
+    } else {
+        result = await action.execute(draft.payload, userId);
+    }
 
     // Mettre à jour la session après exécution
     try {
@@ -848,6 +867,21 @@ async function chat(userMessage, userId, conversationHistory = []) {
     // 2. Exécution
     const data = await executeIntent(intent, args || {}, userId, userMessage, conversationHistory);
     
+    // Enregistrement sécurisé des propositions de devis
+    if (
+        data?.isPendingAction &&
+        data?.draft?.type === 'create_quote_simple'
+    ) {
+        const confirmation = await createConfirmation(
+            userId,
+            data.draft.type,
+            data.draft.payload
+        );
+
+        data.draft.confirmationId = confirmation.id;
+        data.draft.expiresAt = confirmation.expires_at;
+    }
+
     // 3. Formatage
     const response = await formatResponse(userMessage, intent, data, conversationHistory);
 

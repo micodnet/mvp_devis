@@ -4,6 +4,7 @@ const express = require('express');
 const { pool } = require('../db');
 const { authenticateToken } = require('../middleware/auth');
 const { computeAllVariants, validateVariants, getSelectedVariant } = require('../utils/variants/helpers');
+const { calculateQuoteLine, calculateTotals } = require('../utils/financial-calculator');
 
 const { devisService } = require('../services/devisService');
 //const { authMiddleware } = require('../middleware/auth');
@@ -103,16 +104,47 @@ router.put('/:id', authenticateToken, async (req, res) => {
         }
 
         // Recalculer les totaux
-        let subtotal = 0;
-        if (Array.isArray(items)) {
-            for (const it of items) {
-                subtotal += (parseFloat(it.qty) || 0) * (parseFloat(it.unitPrice) || 0);
-            }
-        }
+        // let subtotal = 0;
+        // if (Array.isArray(items)) {
+        //     for (const it of items) {
+        //         subtotal += (parseFloat(it.qty) || 0) * (parseFloat(it.unitPrice) || 0);
+        //     }
+        // }
 
-        //const subtotal = items.reduce((sum, item) => sum + (parseFloat(item.total) || 0), 0);
-        const vatAmount = vatRegime === 'assujetti' ? subtotal * ((parseFloat(vatRate) || 0) / 100) : 0;
-        const total = subtotal + vatAmount;
+        // //const subtotal = items.reduce((sum, item) => sum + (parseFloat(item.total) || 0), 0);
+        // const vatAmount = vatRegime === 'assujetti' ? subtotal * ((parseFloat(vatRate) || 0) / 100) : 0;
+        // const total = subtotal + vatAmount;
+        
+        // Recalcul et validation des montants
+        let subtotal;
+        let vatAmount;
+        let total;
+
+        try {
+            for (const item of items) {
+                const calculated = calculateQuoteLine(item);
+
+                item.qty = calculated.qty;
+                item.unitPrice = calculated.unitPrice;
+                item.total = calculated.total;
+            }
+
+            const totals = calculateTotals(
+                items,
+                vatRegime,
+                vatRate
+            );
+
+            subtotal = totals.subtotal;
+            vatAmount = totals.vatAmount;
+            total = totals.total;
+
+        } catch (err) {
+            return res.status(400).json({
+                error: err.message,
+                code: 'INVALID_QUOTE_CALCULATION'
+            });
+        }
 
         await pool.query(`
             UPDATE quotes

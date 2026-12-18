@@ -5,10 +5,18 @@
 // const { products } = require('../data/price-db.json');
 // console.log(`Catalog loaded: ${products.length} products available.`);
 
+const { calculateQuoteLine } = require('./financial-calculator');
+
 // ============================================================
 // 1. AI PROVIDERS INITIALIZATION
 // ============================================================
 const OpenAI = require('openai');
+
+// Délais maximaux de l'extraction IA
+const EXTRACTION_TIMEOUTS = {
+    REQUEST: 45000,
+    GLOBAL: 120000
+};
 
 // Initialisation du client Groq
 let groqClient = null;
@@ -22,9 +30,15 @@ const GROQ_MODELS = [
 
 try {
     if (process.env.GROQ_API_KEY) {
+        // groqClient = new OpenAI({
+        //     baseURL: 'https://api.groq.com/openai/v1',
+        //     apiKey: process.env.GROQ_API_KEY,
+        // });
         groqClient = new OpenAI({
             baseURL: 'https://api.groq.com/openai/v1',
             apiKey: process.env.GROQ_API_KEY,
+            timeout: EXTRACTION_TIMEOUTS.REQUEST,
+            maxRetries: 0
         });
         console.log('Groq connected (primary).');
     } else {
@@ -32,14 +46,23 @@ try {
     }
 
     if (process.env.OPENROUTER_API_KEY) {
+        // openRouterClient = new OpenAI({
+        //     baseURL: 'https://openrouter.ai/api/v1',
+        //     apiKey: process.env.OPENROUTER_API_KEY,
+        // });
         openRouterClient = new OpenAI({
             baseURL: 'https://openrouter.ai/api/v1',
             apiKey: process.env.OPENROUTER_API_KEY,
+            timeout: EXTRACTION_TIMEOUTS.REQUEST,
+            maxRetries: 0
         });
         console.log('OpenRouter connected (fallback).');
     }
 } catch (e) {
     console.log('OpenAI SDK not loaded.');
+    if (err.code === 'INVALID_QUOTE_LINE') {
+        throw err;
+    }
 }
 
 // Echappe les caracteres speciaux d'une chaine pour utilisation dans une regex.
@@ -661,15 +684,46 @@ async function extractItemsFromText(text, userProducts = []) {
     // logs.push(`Total: ${total.toFixed(2)} €`);
 
 
+    // let lastError = null;
+    // for (const model of GROQ_MODELS) {
+    //     try {
+    //         logs.push('Appel du modele ' + model);
     let lastError = null;
+
+    // Délai global partagé entre les modèles
+    const extractionSignal = AbortSignal.timeout(
+        EXTRACTION_TIMEOUTS.GLOBAL
+    );
+
     for (const model of GROQ_MODELS) {
+
+        if (extractionSignal.aborted) {
+            logs.push('Délai global d’extraction dépassé.');
+            break;
+        }
+
         try {
             logs.push('Appel du modele ' + model);
+
+            const requestSignal = AbortSignal.any([
+                extractionSignal,
+                AbortSignal.timeout(EXTRACTION_TIMEOUTS.REQUEST)
+            ]);
+            // const completion = await groqClient.chat.completions.create({
+            //     model: model,
+            //     messages: [{ role: 'user', content: prompt }],
+            //     temperature: 0.1,
+            //     max_tokens: 2000,
+            // });
             const completion = await groqClient.chat.completions.create({
                 model: model,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.1,
                 max_tokens: 2000,
+            }, {
+                signal: requestSignal,
+                timeout: EXTRACTION_TIMEOUTS.REQUEST,
+                maxRetries: 0
             });
 
             let content = completion.choices[0].message.content.trim();
@@ -697,25 +751,76 @@ async function extractItemsFromText(text, userProducts = []) {
             // if (clientMail) logs.push('Mail client détecté : ' + clientMail);
            
             // Normaliser les items
-            const items = extracted.map(item => {
-                const qty = parseFloat(item.qty) || 1;
-                const unitPrice = parseFloat(item.unitPrice) || 0;
-                const total = parseFloat(item.total) || (qty * unitPrice);
+            // const items = extracted.map(item => {
+            //     const qty = parseFloat(item.qty) || 1;
+            //     const unitPrice = parseFloat(item.unitPrice) || 0;
+            //     const total = parseFloat(item.total) || (qty * unitPrice);
 
-                return {
-                    ref: item.ref || null,
-                    name: item.name || 'Article',
-                    qty: qty,
-                    unitPrice: unitPrice,
-                    total: Math.round(total * 100) / 100
-                };
+            //     return {
+            //         ref: item.ref || null,
+            //         name: item.name || 'Article',
+            //         qty: qty,
+            //         unitPrice: unitPrice,
+            //         total: Math.round(total * 100) / 100
+            //     };
+            // });
+            const items = extracted.map((item, index) => {
+                try {
+                    const { qty, unitPrice, total } =
+                        calculateQuoteLine(item);
+
+                    return {
+                        ref: item.ref || null,
+                        name: item.name || 'Article',
+                        qty,
+                        unitPrice,
+                        total
+                    };
+
+                } catch (err) {
+                    const error = new Error(
+                        `Article ${index + 1} : ${err.message}`
+                    );
+
+                    error.code = 'INVALID_QUOTE_LINE';
+                    throw error;
+                }
             });
 
             return { items, logs };//clientName, clientMail, logs };
+        // } catch (err) {
+        //     logs.push('Echec du modele ' + model + ' : ' + err.message);
+        //     console.warn('Extractor Groq (' + model + ') echec: ' + err.message);
+        //     lastError = err;
+        // }
         } catch (err) {
-            logs.push('Echec du modele ' + model + ' : ' + err.message);
-            console.warn('Extractor Groq (' + model + ') echec: ' + err.message);
             lastError = err;
+
+            if (extractionSignal.aborted) {
+                logs.push('Délai global d’extraction dépassé.');
+                break;
+            }
+
+            const isTimeout = [
+                'AbortError',
+                'TimeoutError',
+                'APIUserAbortError',
+                'APIConnectionTimeoutError'
+            ].includes(err.name);
+
+            if (isTimeout) {
+                logs.push(`Délai dépassé pour ${model}.`);
+                console.warn(`[Extractor] Timeout : ${model}`);
+                continue;
+            }
+
+            logs.push(`Échec du modèle ${model}.`);
+
+            console.warn('[Extractor] Échec du modèle', {
+                model,
+                status: err.status,
+                name: err.name
+            });
         }
     }
 

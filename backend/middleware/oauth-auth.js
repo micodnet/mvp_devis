@@ -1,4 +1,3 @@
-// backend/middleware/oauth-auth.js
 // Middleware d'authentification par OAuth 2.0
 
 const { pool } = require('../db');

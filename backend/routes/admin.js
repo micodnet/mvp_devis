@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { runEmailSequence } = require('../utils/email-sequence');
 const { runExpirationCheck } = require('../utils/email-expiration');
+const { createHash, timingSafeEqual } = require('node:crypto');
 
 const router = express.Router();
 
@@ -21,21 +22,70 @@ const TABLES = [
     'password_reset_tokens',
     'email_log',
     'invoices',
-    'invoice_counters'
+    'invoice_counters',
+    'invoice_sequences'
 ];
 
 // Middleware : vérifie la clé admin
-function requireAdminKey(req, res, next) {
-    const providedKey = req.headers['x-admin-key'] || req.query.key;
-    const expectedKey = process.env.ADMIN_BACKUP_KEY;
+// function requireAdminKey(req, res, next) {
+//     const providedKey = req.headers['x-admin-key'] || req.query.key;
+//     const expectedKey = process.env.ADMIN_BACKUP_KEY;
 
-    if (!expectedKey) {
-        return res.status(500).json({ error: 'ADMIN_BACKUP_KEY non configurée sur le serveur.' });
+//     if (!expectedKey) {
+//         return res.status(500).json({ error: 'ADMIN_BACKUP_KEY non configurée sur le serveur.' });
+//     }
+//     if (!providedKey || providedKey !== expectedKey) {
+//         return res.status(403).json({ error: 'Clé admin invalide ou manquante.' });
+//     }
+//     next();
+// }
+function requireAdminKey(req, res, next) {
+    res.set('Cache-Control', 'no-store');
+
+    const expectedKey = process.env.ADMIN_BACKUP_KEY;
+    const providedKey = req.get('x-admin-key');
+
+    // Vérification de la configuration serveur
+    if (!expectedKey?.trim()) {
+        console.error(
+            '[ADMIN] Configuration administrateur absente.'
+        );
+
+        return res.status(503).json({
+            error: 'Service indisponible.'
+        });
     }
-    if (!providedKey || providedKey !== expectedKey) {
-        return res.status(403).json({ error: 'Clé admin invalide ou manquante.' });
+
+    // Refus des clés transmises dans l'URL
+    if (Object.hasOwn(req.query ?? {}, 'key')) {
+        return res.status(403).json({
+            error: 'Accès refusé.'
+        });
     }
-    next();
+
+    if (!providedKey) {
+        return res.status(403).json({
+            error: 'Accès refusé.'
+        });
+    }
+
+    // Empreintes de taille identique
+    const expectedHash = createHash('sha256')
+        .update(expectedKey)
+        .digest();
+
+    const providedHash = createHash('sha256')
+        .update(providedKey)
+        .digest();
+
+    // Comparaison en temps constant
+    if (!timingSafeEqual(expectedHash, providedHash)) {
+        return res.status(403).json({
+            error: 'Accès refusé.'
+        });
+    }
+
+    return next();
 }
 
 // ============================================================
@@ -73,7 +123,7 @@ router.get('/stats', requireAdminKey, async (req, res) => {
 // ============================================================
 // GET /api/admin/backup — Dump complet de la base en JSON
 // ============================================================
-router.get('/backup', requireAdminKey, async (req, res) => {
+router.get(['/backup', '/backup/download'], requireAdminKey, async (req, res) => {
     try {
         const backup = {
             _meta: {
@@ -90,7 +140,15 @@ router.get('/backup', requireAdminKey, async (req, res) => {
                 const result = await pool.query(`SELECT * FROM ${table}`);
                 backup.data[table] = result.rows;
             } catch (err) {
-                backup.data[table] = { _error: err.message };
+                //backup.data[table] = { _error: err.message };
+                console.error(
+                    `[BACKUP] Erreur de sauvegarde de la table ${table}`,
+                    err.message
+                );
+
+                throw new Error(
+                    'Sauvegarde interrompue : lecture incomplète.'
+                );
             }
         }
 
@@ -110,14 +168,24 @@ router.get('/backup', requireAdminKey, async (req, res) => {
 // GET /api/admin/backup/download — Simple redirection pour forcer le téléchargement
 // (utile pour ouvrir depuis le navigateur avec ?key=xxx)
 // ============================================================
-router.get('/backup/download', requireAdminKey, (req, res) => {
-    res.redirect(`/api/admin/backup?key=${encodeURIComponent(req.query.key)}`);
-});
+// router.get('/backup/download', requireAdminKey, (req, res) => {
+//     res.redirect(`/api/admin/backup?key=${encodeURIComponent(req.query.key)}`);
+// });
 
 // ============================================================
 // POST /api/admin/restore — Restaure une sauvegarde JSON
 // ⚠️ ATTENTION : écrase toutes les données existantes
 // ============================================================
+
+// Restauration HTTP temporairement désactivée
+// en attendant la migration vers une méthode sécurisée.
+router.post('/restore', requireAdminKey, (req, res) => {
+    return res.status(503).json({
+        error: 'Restauration temporairement indisponible.',
+        code: 'RESTORE_DISABLED'
+    });
+});
+
 router.post('/restore', requireAdminKey, express.json({ limit: '50mb' }), async (req, res) => {
     const { data, confirm } = req.body;
 

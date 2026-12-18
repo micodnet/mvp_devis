@@ -333,7 +333,8 @@ router.get('/invoices', requireApiKey('read'), async (req, res) => {
             vatAmount: parseFloat(i.vat_amount),
             total: parseFloat(i.total),
             amountPaid: parseFloat(i.amount_paid) || 0,
-            amountDue: parseFloat(i.amount_due) || parseFloat(i.total),
+            //amountDue: parseFloat(i.amount_due) || parseFloat(i.total),
+            amountDue: Number(i.amount_due ?? i.total ?? 0),
             currency: i.currency || 'EUR',
             status: i.status
         })));

@@ -1,4 +1,3 @@
-// backend/__tests__/i18n.test.js
 // Tests du système i18n
 
 describe('i18n (back-end)', () => {

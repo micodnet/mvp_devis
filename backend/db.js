@@ -1,11 +1,25 @@
-// const { Pool } = require('pg');
+const { Pool } = require('pg');
 
-// const pool = new Pool({
-//     connectionString: process.env.DATABASE_URL,
-//     ssl: { rejectUnauthorized: false } // requis pour Supabase
-// });
+const pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: { rejectUnauthorized: false } // requis pour Supabase
+});
 
-// // Initialisation du schéma (créé une seule fois, idempotent)
+// IMPORTANT : schéma Supabase est déjà complet (créé manuellement).
+// initDB() ne doit PAS recréer les tables, car il pourrait masquer des divergences
+// ou créer des tables avec des colonnes incomplètes.
+// Cette fonction vérifie simplement que la connexion fonctionne.
+async function initDB() {
+    try {
+        const result = await pool.query('SELECT NOW() as now');
+        console.log(`Base de données connectée (${result.rows[0].now})`);
+    } catch (err) {
+        console.error('Impossible de se connecter à la base:', err.message);
+        throw err;
+    }
+}
+
+// Initialisation du schéma (créé une seule fois, idempotent)
 // async function initDB() {
 //     await pool.query(`
 //         CREATE TABLE IF NOT EXISTS users (
@@ -47,31 +61,7 @@
 
 //         CREATE INDEX IF NOT EXISTS idx_quotes_user ON quotes(user_id);
 //     `);
-//     console.log('✅ Base de données initialisée.');
+//     console.log('Base de données initialisée.');
 // }
-
-// module.exports = { pool, initDB };
-
-// backend/db.js
-const { Pool } = require('pg');
-
-const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: false }
-});
-
-// ⚠️ IMPORTANT : ton schéma Supabase est déjà complet (tu l'as créé manuellement).
-// initDB() ne doit PAS recréer les tables, car il pourrait masquer des divergences
-// ou créer des tables avec des colonnes incomplètes.
-// Cette fonction vérifie simplement que la connexion fonctionne.
-async function initDB() {
-    try {
-        const result = await pool.query('SELECT NOW() as now');
-        console.log(`✅ Base de données connectée (${result.rows[0].now})`);
-    } catch (err) {
-        console.error('❌ Impossible de se connecter à la base:', err.message);
-        throw err;
-    }
-}
 
 module.exports = { pool, initDB };

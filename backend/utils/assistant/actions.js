@@ -725,6 +725,8 @@
 // Chaque action a 2 phases : prepare() (brouillon) et execute() (réelle insertion)
 
 const { pool } = require('../../db');
+const { lockConfirmation, completeConfirmation } = require('./confirmations');
+const { calculateQuoteLine, calculateTotals } = require('../financial-calculator');
 
 // ------------------------------------------------------------
 // Helper : parse une date au format naturel → YYYY-MM-DD
@@ -981,6 +983,54 @@ async function getVatRate(client, userId) {
     return res.rows[0]?.vat_rate || 21;
 }
 
+// elle est dans financial mtn
+// function calculateQuoteLine(item) {
+//     if (!item || typeof item !== 'object') {
+//         throw new Error('Article invalide.');
+//     }
+
+//     const parseValue = (value) => {
+//         if (typeof value === 'number') return value;
+
+//         if (typeof value !== 'string') return NaN;
+
+//         const normalized = value.trim().replace(',', '.');
+
+//         if (!/^\d+(?:\.\d+)?$/.test(normalized)) {
+//             return NaN;
+//         }
+
+//         return Number(normalized);
+//     };
+
+//     const qty = parseValue(item.qty);
+//     const unitPrice = parseValue(item.unitPrice);
+
+//     if (!Number.isFinite(qty) || qty <= 0) {
+//         throw new Error(
+//             `Quantité invalide pour ${item.name || 'cet article'}.`
+//         );
+//     }
+
+//     if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+//         throw new Error(
+//             `Prix invalide pour ${item.name || 'cet article'}.`
+//         );
+//     }
+
+//     const cents = Math.round(qty * unitPrice * 100);
+
+//     if (!Number.isSafeInteger(cents)) {
+//         throw new Error('Montant de ligne invalide.');
+//     }
+
+//     return {
+//         qty,
+//         unitPrice,
+//         total: cents / 100
+//     };
+// }
+
 const ACTIONS = {
 
     // ----------------------------------------------------------
@@ -1220,13 +1270,15 @@ const ACTIONS = {
             }
             const clientName = args.clientName || args.client || 'Client non précisé';
 
-            let subtotal = 0;
+            //let subtotal = 0;
             const itemsFormatted = [];
             for (const item of args.items) {
-                const qty = parseFloat(item.qty) || 1;
-                const unitPrice = parseFloat(item.unitPrice) || 0;
-                const total = parseFloat(item.total) || (qty * unitPrice);
-                subtotal += total;
+                // const qty = parseFloat(item.qty) || 1;
+                // const unitPrice = parseFloat(item.unitPrice) || 0;
+                // const total = parseFloat(item.total) || (qty * unitPrice);
+                // subtotal += total;
+                const { qty, unitPrice, total } = calculateQuoteLine(item);
+                //subtotal += total;
                 itemsFormatted.push({
                     ref: item.ref || 'EXT-' + Math.random().toString(36).slice(2, 6).toUpperCase(),
                     name: item.name,
@@ -1235,9 +1287,51 @@ const ACTIONS = {
                     total
                 });
             }
-            const vatRate = parseFloat(args.vatRate) || 21;
-            const vatAmount = args.vatRegime === 'assujetti' ? subtotal * (vatRate / 100) : 0;
-            const total = subtotal + vatAmount;
+            // const vatRate = parseFloat(args.vatRate) || 21;
+            // const vatAmount = args.vatRegime === 'assujetti' ? subtotal * (vatRate / 100) : 0;
+            // const total = subtotal + vatAmount;
+            
+            // Récupération des paramètres TVA de l'entreprise
+            const settingsRes = await pool.query(
+                'SELECT vat_regime, vat_rate FROM settings WHERE user_id = $1',
+                [userId]
+            );
+
+            const settings = settingsRes.rows[0];
+
+            if (!settings || !settings.vat_regime) {
+                throw new Error(
+                    'Veuillez configurer votre régime TVA dans les paramètres.'
+                );
+            }
+
+            const vatRegime = settings.vat_regime;
+
+            if (!['assujetti', 'franchise'].includes(vatRegime)) {
+                throw new Error('Régime TVA non reconnu.');
+            }
+
+            const rawRate = settings.vat_rate;
+
+            const vatRate = vatRegime === 'franchise'
+                ? 0
+                : rawRate == null || String(rawRate).trim() === ''
+                    ? NaN
+                    : Number(rawRate);
+
+            if (!Number.isFinite(vatRate) || vatRate < 0 || vatRate > 100) {
+                throw new Error('Taux de TVA invalide dans les paramètres.');
+            }
+
+            // Calcul des montants
+            // subtotal = Math.round(subtotal * 100) / 100;
+
+            // const vatAmount = vatRegime === 'assujetti'
+            //     ? Math.round(subtotal * (vatRate / 100) * 100) / 100
+            //     : 0;
+
+            // const total = Math.round((subtotal + vatAmount) * 100) / 100;
+            const { subtotal, vatAmount, total } = calculateTotals( itemsFormatted, vatRegime, vatRate );
 
             return {
                 type: 'create_quote_simple',
@@ -1258,36 +1352,63 @@ const ACTIONS = {
                     subtotal,
                     vatAmount,
                     total,
-                    vatRegime: args.vatRegime || 'franchise',
+                    vatRegime, //: args.vatRegime || 'franchise',
                     vatRate
                 }
             };
         },
-        async execute(args, userId) {
+        // async execute(args, userId) {
+        //     const client = await pool.connect();
+        //     try {
+        //         await client.query('BEGIN');
+        async execute(args, userId, confirmationId) {
             const client = await pool.connect();
+
             try {
                 await client.query('BEGIN');
 
+                // Verrouillage de la proposition
+                const confirmation = await lockConfirmation(
+                    client,
+                    confirmationId,
+                    userId
+                );
+
+                // Retour du résultat si déjà exécuté
+                if (confirmation.alreadyCompleted) {
+                    await client.query('COMMIT');
+                    return confirmation.result;
+                }
+
+                // Utilisation exclusive des données enregistrées en base
+                args = confirmation.payload;
                 const items = Array.isArray(args.items) ? args.items : [];
                 if (items.length === 0) {
                     throw new Error('Aucun article fourni pour créer le devis.');
                 }
 
-                let subtotal = 0;
+                //let subtotal = 0;
                 for (const item of items) {
-                    const qty = parseFloat(item.qty) || 0;
-                    const unitPrice = parseFloat(item.unitPrice) || 0;
-                    const lineTotal = parseFloat(item.total) || (qty * unitPrice);
-                    subtotal += lineTotal;
+                    // const qty = parseFloat(item.qty) || 0;
+                    // const unitPrice = parseFloat(item.unitPrice) || 0;
+                    // const lineTotal = parseFloat(item.total) || (qty * unitPrice);
+                    // subtotal += lineTotal;
+                    // item.qty = qty;
+                    // item.unitPrice = unitPrice;
+                    // item.total = lineTotal;
+                    const { qty, unitPrice, total } = calculateQuoteLine(item);
+
+                    //subtotal += total;
                     item.qty = qty;
                     item.unitPrice = unitPrice;
-                    item.total = lineTotal;
+                    item.total = total;
                 }
 
-                subtotal = Math.round(subtotal * 100) / 100;
+                //subtotal = Math.round(subtotal * 100) / 100;
 
                 let vatRegime = args.vatRegime;
-                let vatRate = parseFloat(args.vatRate) || 21;
+                //let vatRate = parseFloat(args.vatRate) || 21;
+                let vatRate = Number(args.vatRate ?? 21);
 
                 if (!vatRegime) {
                     const settingsRes = await client.query(
@@ -1296,40 +1417,52 @@ const ACTIONS = {
                     );
                     if (settingsRes.rows.length > 0) {
                         vatRegime = settingsRes.rows[0].vat_regime || 'franchise';
-                        vatRate = parseFloat(settingsRes.rows[0].vat_rate) || 21;
+                        //vatRate = parseFloat(settingsRes.rows[0].vat_rate) || 21;
+                        vatRate = Number(settingsRes.rows[0].vat_rate ?? 21);
                     } else {
                         vatRegime = 'franchise';
                     }
                 }
 
-                const vatAmount = vatRegime === 'assujetti'
-                    ? Math.round(subtotal * (vatRate / 100) * 100) / 100
-                    : 0;
+                // const vatAmount = vatRegime === 'assujetti'
+                //     ? Math.round(subtotal * (vatRate / 100) * 100) / 100
+                //     : 0;
 
-                const total = Math.round((subtotal + vatAmount) * 100) / 100;
+                // const total = Math.round((subtotal + vatAmount) * 100) / 100;
+                const { subtotal, vatAmount, total } = calculateTotals( items, vatRegime, vatRate );
 
                 if (!Number.isFinite(total)) {
                     throw new Error('Impossible de calculer le total du devis.');
                 }
 
                 // Compteur
-                const counterResult = await client.query(
-                    'SELECT last_number FROM counters WHERE user_id = $1',
-                    [userId]
-                );
-                let newNumber = 1;
-                if (counterResult.rows.length > 0) {
-                    newNumber = counterResult.rows[0].last_number + 1;
-                    await client.query(
-                        'UPDATE counters SET last_number = $1 WHERE user_id = $2',
-                        [newNumber, userId]
-                    );
-                } else {
-                    await client.query(
-                        'INSERT INTO counters (user_id, last_number) VALUES ($1, 1)',
-                        [userId]
-                    );
-                }
+                // const counterResult = await client.query(
+                //     'SELECT last_number FROM counters WHERE user_id = $1',
+                //     [userId]
+                // );
+                // let newNumber = 1;
+                // if (counterResult.rows.length > 0) {
+                //     newNumber = counterResult.rows[0].last_number + 1;
+                //     await client.query(
+                //         'UPDATE counters SET last_number = $1 WHERE user_id = $2',
+                //         [newNumber, userId]
+                //     );
+                // } else {
+                //     await client.query(
+                //         'INSERT INTO counters (user_id, last_number) VALUES ($1, 1)',
+                //         [userId]
+                //     );
+                // }
+                // Compteur atomique PostgreSQL
+                const counterResult = await client.query(`
+                    INSERT INTO counters (user_id, last_number)
+                    VALUES ($1, 1)
+                    ON CONFLICT (user_id)
+                    DO UPDATE SET last_number = COALESCE(counters.last_number, 0) + 1
+                    RETURNING last_number
+                `, [userId]);
+
+                const newNumber = counterResult.rows[0].last_number;
                 const quoteNumber = `DEVIS-${String(newNumber).padStart(4, '0')}-${new Date().getFullYear()}`;
 
                 const issueDate = new Date().toISOString().slice(0, 10);
@@ -1337,13 +1470,57 @@ const ACTIONS = {
                 validUntil.setDate(validUntil.getDate() + 30);
                 const validDate = validUntil.toISOString().slice(0, 10);
 
+    //             const result = await client.query(`
+    //                 INSERT INTO quotes (
+    //                     user_id, quote_number, issue_date, valid_date,
+    //                     subtotal, vat_amount, total, vat_regime, status, items,
+    //                     client_name, client_address, client_vat, client_email
+    //                 )
+    //                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'draft', $9, $10, $11, $12, $13)
+    //                 RETURNING id, quote_number
+    //             `, [
+    //                 userId,
+    //                 quoteNumber,
+    //                 issueDate,
+    //                 validDate,
+    //                 subtotal,
+    //                 vatAmount,
+    //                 total,
+    //                 vatRegime,
+    //                 JSON.stringify(items),
+    //                 args.clientName || 'Client à préciser',
+    //                 args.clientAddress || null,
+    //                 args.clientVat || null,
+    //                 args.clientEmail || null
+    //             ]);
+
+    //             await client.query('COMMIT');
+    //             return {
+    //                 id: result.rows[0].id,
+    //                 quoteNumber: result.rows[0].quote_number,
+    //                 subtotal,
+    //                 vatAmount,
+    //                 total,
+    //                 itemsCount: items.length
+    //             };
+    //         } catch (err) {
+    //             await client.query('ROLLBACK');
+    //             throw err;
+    //         } finally {
+    //             client.release();
+    //         }
+    //     }
+    // },
                 const result = await client.query(`
                     INSERT INTO quotes (
                         user_id, quote_number, issue_date, valid_date,
                         subtotal, vat_amount, total, vat_regime, status, items,
                         client_name, client_address, client_vat, client_email
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'draft', $9, $10, $11, $12, $13)
+                    VALUES (
+                        $1, $2, $3, $4, $5, $6, $7, $8,
+                        'draft', $9, $10, $11, $12, $13
+                    )
                     RETURNING id, quote_number
                 `, [
                     userId,
@@ -1361,8 +1538,8 @@ const ACTIONS = {
                     args.clientEmail || null
                 ]);
 
-                await client.query('COMMIT');
-                return {
+                // Construction du résultat définitif
+                const quoteResult = {
                     id: result.rows[0].id,
                     quoteNumber: result.rows[0].quote_number,
                     subtotal,
@@ -1370,6 +1547,20 @@ const ACTIONS = {
                     total,
                     itemsCount: items.length
                 };
+
+                // Enregistrement de la confirmation dans la même transaction
+                await completeConfirmation(
+                    client,
+                    confirmationId,
+                    userId,
+                    quoteResult
+                );
+
+                // Validation définitive de la transaction
+                await client.query('COMMIT');
+
+                return quoteResult;
+
             } catch (err) {
                 await client.query('ROLLBACK');
                 throw err;
@@ -1631,7 +1822,7 @@ const ACTIONS = {
                 website: s.website,
                 logo: s.logo,
                 vatRegime: s.vat_regime,
-                vatRate: parseFloat(s.vat_rate) || 21
+                vatRate: Number(s.vat_rate ?? 21) //parseFloat(s.vat_rate) || 21
             };
 
             const pdfBytes = await generateQuotePDF(
@@ -2254,7 +2445,7 @@ const ACTIONS = {
                 companyName: s.company_name, address: s.address, siret: s.siret,
                 tva: s.tva, phone: s.phone, email: s.email, website: s.website,
                 logo: s.logo, iban: s.iban, bic: s.bic, bank_name: s.bank_name,
-                vatRegime: s.vat_regime, vatRate: parseFloat(s.vat_rate) || 21
+                vatRegime: s.vat_regime, vatRate: Number(s.vat_rate ?? 21) //parseFloat(s.vat_rate) || 21
             };
 
             const pdfBytes = await generateInvoicePDF(

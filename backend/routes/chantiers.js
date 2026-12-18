@@ -4,13 +4,8 @@
 const express = require('express');
 const { pool } = require('../db');
 const { authenticateToken } = require('../middleware/auth');
-const {
-    logChantierEvent,
-    computeChantierStats,
-    getChantierTimeline,
-    checkChantierAccess
-} = require('../utils/chantiers/helpers');
-
+const { logChantierEvent, computeChantierStats, getChantierTimeline, checkChantierAccess } = require('../utils/chantiers/helpers');
+const { nextInvoiceNumber, withInvoiceTransaction } = require('../utils/invoice-number');
 const { chantierService } = require('../services/chantierService');
 //const { authMiddleware } = require('../middleware/auth');
 const { asyncHandler } = require('../middleware/errorHandler');
@@ -373,7 +368,8 @@ router.get('/:id/invoices', authenticateToken, async (req, res) => {
             dueDate: r.due_date,
             total: parseFloat(r.total),
             amountPaid: parseFloat(r.amount_paid) || 0,
-            amountDue: parseFloat(r.amount_due) || parseFloat(r.total),
+            //amountDue: parseFloat(r.amount_due) || parseFloat(r.total),
+            amountDue: Number(r.amount_due ?? r.total ?? 0),
             status: r.status
         })));
     } catch (err) {
@@ -561,50 +557,150 @@ router.post('/:id/facturer-tout', authenticateToken, async (req, res) => {
             }
         }
 
-        const vatRate = parseFloat(settings.vat_rate) || 21;
+        //const vatRate = parseFloat(settings.vat_rate) || 21;
+        const vatRate = Number(settings.vat_rate ?? 21);
         const vatAmount = vatRegime === 'assujetti' 
             ? Math.round(totalSubtotal * (vatRate / 100) * 100) / 100 
             : 0;
         const total = Math.round((totalSubtotal + vatAmount) * 100) / 100;
 
-        // Générer un numéro de facture
-        const { generateInvoiceNumber } = require('../utils/invoice-helpers');
-        const invoiceNumber = await generateInvoiceNumber(req.user.id, 'invoice');
+        // // Générer un numéro de facture
+        // const { generateInvoiceNumber } = require('../utils/invoice-helpers');
+        // const invoiceNumber = await generateInvoiceNumber(req.user.id, 'invoice');
 
+        // // Dates
+        // const issueDate = new Date().toISOString().slice(0, 10);
+        // const dueDate = new Date();
+        // dueDate.setDate(dueDate.getDate() + (parseInt(settings.payment_terms) || 30));
+
+        // // Créer la facture
+        // const insertResult = await pool.query(`
+        //     INSERT INTO invoices (
+        //         user_id, invoice_number, invoice_type, issue_date, due_date,
+        //         subtotal, vat_amount, total, vat_regime, status, items,
+        //         client_id, client_name, client_address, client_vat, client_email,
+        //         chantier_id, amount_due, notes
+        //     )
+        //     VALUES ($1, $2, 'invoice', $3, $4, $5, $6, $7, $8, 'draft', $9,
+        //             $10, $11, $12, $13, $14, $15, $16, $17)
+        //     RETURNING *
+        // `, [
+        //     req.user.id, invoiceNumber, issueDate, dueDate.toISOString().slice(0, 10),
+        //     totalSubtotal, vatAmount, total, vatRegime,
+        //     JSON.stringify(allItems),
+        //     chantier.client_id, chantier.client_name, chantier.client_address,
+        //     null, null,
+        //     chantierId, total,
+        //     `Facturation groupée du chantier "${chantier.name}" (${quotesResult.rows.length} devis)`
+        // ]);
+        
         // Dates
         const issueDate = new Date().toISOString().slice(0, 10);
-        const dueDate = new Date();
-        dueDate.setDate(dueDate.getDate() + (parseInt(settings.payment_terms) || 30));
 
-        // Créer la facture
-        const insertResult = await pool.query(`
-            INSERT INTO invoices (
-                user_id, invoice_number, invoice_type, issue_date, due_date,
-                subtotal, vat_amount, total, vat_regime, status, items,
-                client_id, client_name, client_address, client_vat, client_email,
-                chantier_id, amount_due, notes
-            )
-            VALUES ($1, $2, 'invoice', $3, $4, $5, $6, $7, $8, 'draft', $9,
-                    $10, $11, $12, $13, $14, $15, $16, $17)
-            RETURNING *
-        `, [
-            req.user.id, invoiceNumber, issueDate, dueDate.toISOString().slice(0, 10),
-            totalSubtotal, vatAmount, total, vatRegime,
-            JSON.stringify(allItems),
-            chantier.client_id, chantier.client_name, chantier.client_address,
-            null, null,
-            chantierId, total,
-            `Facturation groupée du chantier "${chantier.name}" (${quotesResult.rows.length} devis)`
-        ]);
+        const paymentTerms = Number(
+            settings.payment_terms ?? 30
+        );
 
-        // Log événement
-        await logChantierEvent(req.user.id, chantierId, 'invoice_created', {
-            invoiceId: insertResult.rows[0].id,
-            invoiceNumber,
-            total,
-            quotesCount: quotesResult.rows.length
-        });
+        if (!Number.isInteger(paymentTerms) || paymentTerms < 0) {
+            return res.status(400).json({
+                error: 'Délai de paiement invalide.'
+            });
+        }
 
+        const dueDate = new Date(issueDate);
+
+        dueDate.setUTCDate(
+            dueDate.getUTCDate() + paymentTerms
+        );
+
+        // Récupération du préfixe personnalisé
+        const prefixResult = await pool.query(
+            'SELECT invoice_prefix FROM settings WHERE user_id = $1',
+            [req.user.id]
+        );
+
+        const prefix = prefixResult.rows[0]?.invoice_prefix || 'FAC';
+
+        // Création transactionnelle de la facture chantier
+        const insertResult = await withInvoiceTransaction(
+            pool,
+            async (db) => {
+
+                const number = await nextInvoiceNumber(
+                    db,
+                    req.user.id,
+                    'invoice',
+                    prefix,
+                    issueDate
+                );
+
+                return db.query(`
+                    INSERT INTO invoices (
+                        user_id, invoice_number, invoice_type,
+                        issue_date, due_date,
+                        subtotal, vat_amount, total,
+                        vat_regime, status, items,
+                        client_id, client_name, client_address,
+                        client_vat, client_email,
+                        chantier_id, amount_due, notes
+                    )
+                    VALUES (
+                        $1, $2, 'invoice', $3, $4,
+                        $5, $6, $7, $8, 'draft', $9,
+                        $10, $11, $12, $13, $14,
+                        $15, $16, $17
+                    )
+                    RETURNING *
+                `, [
+                    req.user.id,
+                    number,
+                    issueDate,
+                    dueDate.toISOString().slice(0, 10),
+                    totalSubtotal,
+                    vatAmount,
+                    total,
+                    vatRegime,
+                    JSON.stringify(allItems),
+                    chantier.client_id,
+                    chantier.client_name,
+                    chantier.client_address,
+                    null,
+                    null,
+                    chantierId,
+                    total,
+                    `Facturation groupée du chantier "${chantier.name}" (${quotesResult.rows.length} devis)`
+                ]);
+            }
+        );
+
+        // Numéro disponible pour le journal du chantier
+        const invoiceNumber = insertResult.rows[0].invoice_number;
+
+        // // Log événement
+        // await logChantierEvent(req.user.id, chantierId, 'invoice_created', {
+        //     invoiceId: insertResult.rows[0].id,
+        //     invoiceNumber,
+        //     total,
+        //     quotesCount: quotesResult.rows.length
+        // });
+        try {
+            await logChantierEvent(
+                req.user.id,
+                chantierId,
+                'invoice_created',
+                {
+                    invoiceId: insertResult.rows[0].id,
+                    invoiceNumber,
+                    total,
+                    quotesCount: quotesResult.rows.length
+                }
+            );
+        } catch (logError) {
+            console.error(
+                '[Chantier] Facture créée mais journalisation échouée :',
+                logError.message
+            );
+        }
         res.json({
             success: true,
             invoice: insertResult.rows[0],

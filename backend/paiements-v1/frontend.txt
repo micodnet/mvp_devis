@@ -1,0 +1,40 @@
+// Dans la fonction qui enregistre un paiement manuel, remplacer le bloc
+// try/catch qui commence par showToast('Enregistrement...', 'info')
+// jusqu'au catch inclus, en conservant la fermeture de la fonction.
+const pending = window.devisPaymentsPending ??= new Map();
+const invoiceKey = String(invoiceId);
+let attempt = pending.get(invoiceKey);
+if (attempt?.busy) return;
+const paymentMethod = method || 'virement';
+if (attempt) {
+    if (attempt.amount !== amount || attempt.paymentMethod !== paymentMethod) {
+        showToast('Paiement précédent incertain. Vérifie l’historique avant de recharger.', 'error');
+        return;
+    }
+} else {
+    attempt = {amount, paymentMethod, requestId: crypto.randomUUID(),
+        paymentDate: new Date().toISOString().slice(0,10)};
+    pending.set(invoiceKey, attempt);
+}
+attempt.busy = true;
+try {
+    const {busy, ...payload} = attempt;
+    showToast('Enregistrement...', 'info');
+    const res = await apiFetch('/api/invoices/' + invoiceId + '/payments', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) {
+        if ([400,404,409].includes(res.status)) pending.delete(invoiceKey);
+        showToast(data.error || 'Paiement non confirmé.', 'error');
+        return;
+    }
+    pending.delete(invoiceKey);
+    showToast('Paiement confirmé. Reste dû : ' + data.invoiceState.amountDue.toFixed(2), 'success');
+    loadInvoices();
+} catch {
+    showToast('Réponse incertaine. Vérifie l’historique avant de réessayer.', 'error');
+} finally {
+    attempt.busy = false;
+}

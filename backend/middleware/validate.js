@@ -1,4 +1,3 @@
-// express/middleware/validate.js
 const { BadRequest } = require('../errors/AppError');
 
 /**

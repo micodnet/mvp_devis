@@ -4,6 +4,7 @@
 const OpenAI = require('openai');
 const { normalizeMessage } = require('./normalizer');
 const { buildSessionSummary } = require('./session');
+const { getAIOptions } = require('../ai-timeout');
 
 let groqClient = null;
 if (process.env.GROQ_API_KEY) {
@@ -314,7 +315,7 @@ async function detectIntent(message, conversationHistory = [], userId = null) {
                 temperature: 0,
                 max_tokens: 500,
                 response_format: { type: 'json_object' },
-            });
+            }, getAIOptions());
 
             let content = completion.choices[0].message.content;
             content = content.replace(/```json/g, '').replace(/```/g, '').trim();

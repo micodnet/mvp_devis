@@ -57,7 +57,8 @@ router.get('/invoice/:invoiceId', authenticateToken, async (req, res) => {
                 number: invoice.invoice_number,
                 total: parseFloat(invoice.total),
                 amountPaid: parseFloat(invoice.amount_paid) || 0,
-                amountDue: parseFloat(invoice.amount_due) || parseFloat(invoice.total),
+                //amountDue: parseFloat(invoice.amount_due) || parseFloat(invoice.total),
+                amountDue: Number(invoice.amount_due ?? invoice.total ?? 0),
                 currency: invoice.currency || 'EUR',
                 status: invoice.status
             },

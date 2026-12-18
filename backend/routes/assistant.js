@@ -4,13 +4,16 @@
 const express = require('express');
 const { authenticateToken } = require('../middleware/auth');
 const { chat, confirmAction } = require('../utils/assistant/orchestrator');
+const { aiRateLimit } = require('../middleware/ai-rate-limit');
+const { acquireSlot, releaseSlot } = require('../middleware/ai-concurrency');
+const { runWithAITimeout } = require('../utils/ai-timeout');
 
 const router = express.Router();
 
 // ============================================================
 // POST /api/assistant/chat — Envoyer un message à l'assistant
 // ============================================================
-router.post('/chat', authenticateToken, async (req, res) => {
+router.post('/chat', authenticateToken, aiRateLimit('clara_chat', 15, 60), async (req, res) => {
     const { message, history } = req.body;
     if (!message || !message.trim()) {
         return res.status(400).json({ error: 'Message vide.' });
@@ -32,8 +35,53 @@ router.post('/chat', authenticateToken, async (req, res) => {
     }
 
     try {
-        const result = await chat(message.trim(), req.user.id, conversationHistory);
-        res.json(result);
+        // const result = await chat(message.trim(), req.user.id, conversationHistory);
+        // res.json(result);
+        const userId = req.user.id;
+
+        const requestId = await acquireSlot(
+            userId,
+            'clara_chat'
+        );
+
+        if (!requestId) {
+            res.setHeader('Retry-After', '3');
+
+            return res.status(429).json({
+                error: 'Clara traite déjà votre demande. Veuillez patienter.',
+                code: 'AI_BUSY'
+            });
+        }
+
+        try {
+            // const result = await chat(
+            //     message.trim(),
+            //     userId,
+            //     conversationHistory
+            // );
+            const result = await runWithAITimeout(() =>
+                chat(
+                    message.trim(),
+                    userId,
+                    conversationHistory
+                )
+            );
+            return res.json(result);
+
+        } finally {
+            try {
+                await releaseSlot(
+                    userId,
+                    'clara_chat',
+                    requestId
+                );
+            } catch (releaseError) {
+                console.error(
+                    '[Clara] Erreur de libération :',
+                    releaseError.message
+                );
+            }
+        }
     } catch (err) {
         console.error('Erreur assistant:', err);
         res.status(500).json({ error: err.message || 'Erreur serveur.' });
@@ -43,7 +91,7 @@ router.post('/chat', authenticateToken, async (req, res) => {
 // ============================================================
 // POST /api/assistant/confirm — Confirmer une action préparée
 // ============================================================
-router.post('/confirm', authenticateToken, async (req, res) => {
+router.post('/confirm', authenticateToken, aiRateLimit('clara_confirm', 10, 60), async (req, res) => {
     const { draft } = req.body;
     if (!draft || !draft.type) {
         return res.status(400).json({ error: 'Action invalide.' });

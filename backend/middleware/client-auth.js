@@ -1,4 +1,3 @@
-// backend/middleware/client-auth.js
 // Middleware d'authentification pour le portail client
 
 const { pool } = require('../db');
@@ -17,7 +16,7 @@ function requireClientAuth(req, res, next) {
         return res.status(401).json({ error: 'Session expiree ou invalide.' });
     }
 
-    // Verifier que le compte est toujours actif
+    // Verifie que le compte est toujours actif
     pool.query(
         'SELECT id, active FROM client_accounts WHERE id = $1',
         [decoded.id]

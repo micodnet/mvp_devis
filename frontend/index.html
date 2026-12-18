@@ -8724,7 +8724,8 @@
 
         window.changeInvoiceStatus = async function(id, currentStatus) {
             const order = ['draft', 'sent', 'paid', 'overdue'];
-            const next = order[(order.indexOf(currentStatus) + 1) % order.length];
+            //const next = ['partial','overdue'].includes(currentStatus) ? 'paid' : order[(order.indexOf(currentStatus) + 1) % order.length];
+            const next = currentStatus === 'partial' ? 'paid': order[(order.indexOf(currentStatus) + 1) % order.length];
             const labels = { draft: 'Brouillon', sent: 'Envoyée', paid: 'Payée', overdue: 'En retard' };
             if (!confirm(`Changer le statut vers "${labels[next]}" ?`)) return;
             try {
@@ -8733,7 +8734,7 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ status: next })
                 });
-                if (!res.ok) throw new Error('Erreur');
+                if (!res.ok) { const data=await res.json(); throw new Error(data.error || 'Erreur'); }
                 showToast(`✅ Statut : ${labels[next]}`, 'success');
                 loadInvoices();
             } catch (err) { showToast('Erreur : ' + err.message, 'error'); }
@@ -8789,8 +8790,8 @@
             const amountInput = prompt(`Montant du paiement reçu (€) :\nMontant total : ${total.toFixed(2)} €`, total.toFixed(2));
             if (!amountInput) return;
             
-            const amount = parseFloat(amountInput.replace(',', '.'));
-            if (isNaN(amount) || amount <= 0) {
+            const amount = amountInput.trim().replace(',', '.');
+            if (!/^\d{1,10}(?:\.\d{1,2})?$/.test(amount) || Number(amount) <= 0) {
                 showToast('Montant invalide.', 'error');
                 return;
             }
@@ -8798,24 +8799,42 @@
             const method = prompt('Mode de paiement (virement, carte, espèces, chèque) :', 'virement');
             if (method === null) return;
             
+            const pending = window.devisPaymentsPending ??= new Map();
+            const invoiceKey = String(invoiceId);
+            let attempt = pending.get(invoiceKey);
+            if (attempt?.busy) return;
+            const paymentMethod = method || 'virement';
+            if (attempt) {
+                if (attempt.amount !== amount || attempt.paymentMethod !== paymentMethod) {
+                    showToast('Paiement précédent incertain. Vérifie l’historique avant de recharger.', 'error');
+                    return;
+                }
+            } else {
+                attempt = {amount, paymentMethod, requestId: crypto.randomUUID(),
+                    paymentDate: new Date().toISOString().slice(0,10)};
+                pending.set(invoiceKey, attempt);
+            }
+            attempt.busy = true;
             try {
+                const {busy, ...payload} = attempt;
                 showToast('Enregistrement...', 'info');
-                const res = await apiFetch(`/api/invoices/${invoiceId}/payments`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ 
-                        amount, 
-                        paymentMethod: method || 'virement',
-                        paymentDate: new Date().toISOString().slice(0, 10)
-                    })
+                const res = await apiFetch('/api/invoices/' + invoiceId + '/payments', {
+                    method: 'POST', headers: {'Content-Type':'application/json'},
+                    body: JSON.stringify(payload)
                 });
                 const data = await res.json();
-                if (!res.ok) throw new Error(data.error || 'Erreur');
-                
-                showToast(`✅ Paiement enregistré — Reste dû : ${data.invoiceState.amountDue.toFixed(2)} €`, 'success');
+                if (!res.ok) {
+                    if ([400,404,409].includes(res.status)) pending.delete(invoiceKey);
+                    showToast(data.error || 'Paiement non confirmé.', 'error');
+                    return;
+                }
+                pending.delete(invoiceKey);
+                showToast('Paiement confirmé. Reste dû : ' + data.invoiceState.amountDue.toFixed(2), 'success');
                 loadInvoices();
-            } catch (err) {
-                showToast('Erreur : ' + err.message, 'error');
+            } catch {
+                showToast('Réponse incertaine. Vérifie l’historique avant de réessayer.', 'error');
+            } finally {
+                attempt.busy = false;
             }
         };
 
@@ -8823,10 +8842,15 @@
             const reason = prompt('Raison de l\'avoir :', 'Annulation');
             if (!reason) return;
             
-            const partial = confirm('Créer un avoir total ?\n\nOK = avoir total\nAnnuler = avoir partiel');
+            //const partial = confirm('Créer un avoir total ?\n\nOK = avoir total\nAnnuler = avoir partiel');
+            const fullCredit = confirm(
+                'Créer un avoir sur la totalité du solde disponible ?\n\n' +
+                'OK = avoir total\nAnnuler = avoir partiel'
+            );
             let amount = null;
             
-            if (!partial) {
+            //if (!partial) {
+            if (!fullCredit) {
                 const amountInput = prompt('Montant de l\'avoir (€) :');
                 if (!amountInput) return;
                 amount = parseFloat(amountInput.replace(',', '.'));
@@ -8841,7 +8865,8 @@
                 const res = await apiFetch(`/api/invoices/${invoiceId}/credit-note`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ reason, amount, fullCredit: partial })
+                    //body: JSON.stringify({ reason, amount, fullCredit: partial })
+                    body: JSON.stringify({ reason, amount, fullCredit })
                 });
                 const data = await res.json();
                 if (!res.ok) throw new Error(data.error || 'Erreur');
@@ -19774,6 +19799,18 @@
             }
         })();
 
+    </script>
+    <script>
+        //desactive la roulette de souris sur les numerotations
+        document.addEventListener('wheel', (event) => {
+            const input = document.activeElement;
+
+            if (input instanceof HTMLInputElement &&
+                input.type === 'number' &&
+                event.target === input) {
+                input.blur();
+            }
+        }, { passive: true });
     </script>
 </body>
 </html>

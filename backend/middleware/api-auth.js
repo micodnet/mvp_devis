@@ -1,4 +1,3 @@
-// backend/middleware/api-auth.js
 // Middleware d'authentification par cle API
 
 const { authenticateApiKey, hasScope, logApiCall, checkRateLimit } = require('../utils/api/auth');

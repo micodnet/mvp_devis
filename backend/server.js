@@ -7,6 +7,8 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { Resend } = require('resend');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
 
 const { pool, initDB } = require('./db');
 const { authenticateToken } = require('./middleware/auth');
@@ -16,7 +18,9 @@ const { extractItemsFromText } = require('./utils/extractor');
 const { generateQuotePDF } = require('./utils/pdf-generator');
 const { checkAndIncrementQuota } = require('./utils/quota');
 const { startRemindersCron } = require('./utils/cron/reminders-cron');
+const { cleanupConfirmations } = require('./utils/assistant/confirmations');
 const { autoPrepareFromSignedQuote } = require('./utils/purchase-orders/auto-prepare');
+const { calculateQuoteLine, calculateTotals } = require('./utils/financial-calculator');
 
 const authRoutes = require('./routes/auth');
 const { router: stripeRoutes, stripeWebhook } = require('./routes/stripe');
@@ -112,9 +116,28 @@ function safeRequire(path, exportName) {
 const ENABLE_QUOTA_LIMITS = false;
 
 const app = express();
-const port = process.env.PORT || 3000;
+const port = process.env.PORT || 3001;
+
+app.use(helmet({
+  contentSecurityPolicy: false, // configurer à part
+}));
 
 app.set('trust proxy', 1);// Trust Render's proxy (needed for req.protocol = https)
+
+// Limite globale (par IP)
+app.use('/api', rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+}));
+
+// Limite stricte sur l'auth (anti brute-force)
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: 'Trop de tentatives, réessayez dans 15 min',
+});
 
 // Webhook Stripe: a besoin du body brut pour vérifier la signature
 app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), stripeWebhook);
@@ -123,7 +146,21 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), strip
 app.use('/api/stripe-webhooks', express.raw({ type: 'application/json' }), stripeWebhookRoutes);
 
 // Middleware
-app.use(cors());
+const allowedOrigins = [
+  'https://mvp-devis.onrender.com/',
+  'https://www.mvp-devis.onrender.com/',
+  'http://localhost:3001', // dev uniquement
+];
+
+app.use(cors({
+  origin: (origin, cb) => {
+    // autorise les requêtes sans Origin (mobile, Postman, server-to-server)
+    if (!origin) return cb(null, true);
+    if (allowedOrigins.includes(origin)) return cb(null, true);
+    cb(new Error('CORS blocked'));
+  },
+  credentials: true,
+}));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.static(path.join(__dirname, '../frontend')));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
@@ -131,7 +168,10 @@ app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
 // Routes publiques
-app.use('/api/auth', authRoutes);
+// app.use('/api/v1/auth/login', authLimiter);
+// app.use('/api/v1/auth/register', authLimiter);
+
+app.use('/api/auth', authLimiter, authRoutes);
 app.use('/api/stripe', stripeRoutes);
 app.use('/api/products', productsRoutes);
 app.use('/api/clients', clientsRoutes);
@@ -218,7 +258,7 @@ app.get('/api/settings', authenticateToken, async (req, res) => {
             website: s.website,
             logo: s.logo,
             vatRegime: s.vat_regime || 'franchise',
-            vatRate: parseFloat(s.vat_rate) || 21,
+            vatRate: Number(s.vat_rate ?? 21), //parseFloat(s.vat_rate) || 21,
             signatureMethod: s.signature_method || 'none',
             iban: s.iban,
             bic: s.bic,
@@ -282,7 +322,7 @@ app.post('/api/settings', authenticateToken, async (req, res) => {
             website,
             logo,
             vatRegime || 'franchise',
-            vatRate || 21,
+            vatRate ?? 21,
             signatureMethod || 'none',
             iban || null,
             bic || null,
@@ -413,7 +453,7 @@ app.post('/api/generate-quote', authenticateToken, upload.single('file'), async 
         }
         
         // ---- Calcul HT ----
-        const subtotal = items.reduce((sum, item) => sum + item.total, 0);
+        //const subtotal = items.reduce((sum, item) => sum + item.total, 0);
 
         // ---- CHARGEMENT DES PARAMÈTRES (AVANT le calcul de TVA) ----
         const settingsResult = await pool.query(
@@ -423,11 +463,31 @@ app.post('/api/generate-quote', authenticateToken, upload.single('file'), async 
         const s = settingsResult.rows[0] || {};
 
         const vatRegime = s.vat_regime || 'franchise';
-        const vatRate = parseFloat(s.vat_rate) || 21;
+        const vatRate = Number(s.vat_rate ?? 21); //parseFloat(s.vat_rate) || 21;
 
         // ---- Calcul TVA et TTC ----
-        const vatAmount = vatRegime === 'assujetti' ? subtotal * (vatRate / 100) : 0;
-        const total = subtotal + vatAmount;
+        // const vatAmount = vatRegime === 'assujetti' ? subtotal * (vatRate / 100) : 0;
+        // const total = subtotal + vatAmount;
+        
+        // Recalcul des lignes depuis les quantités et prix unitaires
+        for (const item of items) {
+            const calculated = calculateQuoteLine(item);
+
+            item.qty = calculated.qty;
+            item.unitPrice = calculated.unitPrice;
+            item.total = calculated.total;
+        }
+
+        // Moteur financier commun
+        const {
+            subtotal,
+            vatAmount,
+            total
+        } = calculateTotals(
+            items,
+            vatRegime,
+            vatRate
+        );
 
         logs.push(`Total HT : ${subtotal.toFixed(2)} €`);
         if (vatRegime === 'assujetti') {
@@ -892,7 +952,7 @@ app.get('/api/public/quotes/:token', async (req, res) => {
                 website: s.website,
                 logo: s.logo,
                 vatRegime: s.vat_regime,
-                vatRate: parseFloat(s.vat_rate) || 21,
+                vatRate: Number(s.vat_rate ?? 21), //parseFloat(s.vat_rate) || 21,
                 signatureMethod: s.signature_method || 'checkbox'
             }
         });
@@ -1145,7 +1205,7 @@ app.get('/api/public/quotes/:token/pdf', async (req, res) => {
             website: s.website,
             logo: s.logo,
             vatRegime: s.vat_regime,
-            vatRate: parseFloat(s.vat_rate) || 21
+            vatRate: Number(s.vat_rate ?? 21) //parseFloat(s.vat_rate) || 21
         };
 
         const client = {
@@ -1169,7 +1229,7 @@ app.get('/api/public/quotes/:token/pdf', async (req, res) => {
             parseFloat(q.vat_amount) || 0,
             parseFloat(q.total),
             q.vat_regime,
-            parseFloat(s.vat_rate) || 21,
+            Number(s.vat_rate ?? 21), //parseFloat(s.vat_rate) || 21,
             q.quote_number,
             q.issue_date,
             q.valid_date,
@@ -1502,6 +1562,34 @@ initDB()
             } else {
                 console.warn('⏭Job cleanup sessions désactivé (fonction introuvable dans ./utils/assistant/session)');
             }
+
+            // Nettoyage automatique des confirmations de Clara
+            let confirmationCleanupRunning = false;
+
+            setInterval(() => {
+                safeJob('assistant-confirmations-cleanup', async () => {
+                    if (confirmationCleanupRunning) return;
+
+                    confirmationCleanupRunning = true;
+
+                    try {
+                        const deleted = await cleanupConfirmations();
+
+                        if (deleted > 0) {
+                            console.log(
+                                `[Clara] ${deleted} confirmation(s) supprimée(s).`
+                            );
+                        }
+                    } catch (err) {
+                        console.error(
+                            '[Clara] Erreur nettoyage confirmations :',
+                            err.message
+                        );
+                    } finally {
+                        confirmationCleanupRunning = false;
+                    }
+                });
+            }, 15 * 60 * 1000);
 
             // ── Supervisor cron (optionnel) ───────────────────────────────────
             if (process.env.SUPERVISOR_ENABLED === "1") {

@@ -1,4 +1,3 @@
-// backend/__tests__/auth-validation.test.js
 // Tests de validation pour l'authentification
 
 describe('Validation signup', () => {

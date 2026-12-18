@@ -137,8 +137,10 @@ router.post('/invoice/:invoiceId/checkout', authenticateToken, async (req, res) 
             return res.status(400).json({ error: 'Cette facture est deja payee.' });
         }
 
-        const amount = parseFloat(invoice.amount_due || invoice.total);
-        if (!amount || amount <= 0) {
+        //const amount = parseFloat(invoice.amount_due || invoice.total);
+        const amount = Number( invoice.amount_due ?? invoice.total ?? 0);
+        //if (!amount || amount <= 0) {
+        if (!Number.isFinite(amount) || amount <= 0) {
             return res.status(400).json({ error: 'Montant invalide.' });
         }
 

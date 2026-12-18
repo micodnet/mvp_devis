@@ -1,4 +1,3 @@
-// backend/__tests__/quotes-calculation.test.js
 // Tests des calculs de devis (totaux, TVA, franchise)
 
 describe('Calculs de devis', () => {

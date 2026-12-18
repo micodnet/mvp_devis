@@ -1,4 +1,3 @@
-// backend/__tests__/csv-parsing.test.js
 // Tests du parsing CSV et détection de colonnes
 
 describe('Détection des colonnes CSV', () => {
